@@ -24,6 +24,11 @@ export function days(start, end) {
   return {total,months};
 }
 const deniedReentry = mail => mail?.tipo === 'ALTA' && /reingreso\s+denegado/i.test(text(mail.motivo_alta));
+const isProfessionalDisease = mail => mail?.tipo === 'DENUNCIA' &&
+  ['ENFERMEDAD PROFESIONAL','ENFERMEDADES PROFESIONALES','EP'].includes(
+    text(mail.tipo_accidente).normalize('NFD').replace(/[\u0300-\u036f]/g,'').toUpperCase().replace(/\s+/g,' '));
+const originStart = mail => ymd(mail.tipo === 'REINGRESO' ? mail.fecha_movimiento :
+  isProfessionalDisease(mail) ? mail.fecha_correo : mail.fecha_accidente);
 export function buildPlan(rows, existing, dotacion, today) {
   const groups = new Map(), pending = [];
   rows.forEach((r,index) => {
@@ -58,6 +63,9 @@ export function buildPlan(rows, existing, dotacion, today) {
     const known = new Map((old?.SIML_Movimientos || []).map(r=>[text(r.id_correo),r]));
     for (const mail of mails) known.set(text(mail.id_correo),mail);
     const sorted = [...known.values()].sort((a,b)=>text(a.fecha_correo).localeCompare(text(b.fecha_correo)) || (a._row||0)-(b._row||0));
+    const reingresado = sorted.some(r=>r.tipo==='REINGRESO') ||
+      ['SI','SÍ'].includes(text(old?.Reingresado).toUpperCase()) || old?.SIML_UltimoTipo==='REINGRESO' ? 'SI' : 'NO';
+    const reingresadoChanged = text(old?.Reingresado) !== reingresado;
     const byCommission = mail => mail?.tipo === 'REINGRESO' && !text(mail.denuncia_ingresada_por) &&
       /se\s+recibe\s+dcm\s+nro\.?\s+expediente\s+srt\s*:/i.test(text(mail.descripcion));
     const reporterMail = [...sorted].reverse().find(r=>text(r.denuncia_ingresada_por) || r.tipo==='DENUNCIA' || byCommission(r));
@@ -88,8 +96,8 @@ export function buildPlan(rows, existing, dotacion, today) {
       const calculation = start ? days(start,end) : null;
       const correctDays = !calculation || String(old['Dias_ Caidos']) === String(calculation.total);
       if (text(old.TipoAccidente)==='A' && ymd(old.Hasta)===end && text(old.Rechazado)===rejected &&
-          correctDays && !reporterChanged && ids.every(id=>processed.has(id))) continue;
-      const patch = {Hasta:end,TipoAccidente:'A',Rechazado:rejected,SIML_UltimoTipo:'ALTA',
+          correctDays && !reingresadoChanged && !reporterChanged && ids.every(id=>processed.has(id))) continue;
+      const patch = {Reingresado:reingresado,Hasta:end,TipoAccidente:'A',Rechazado:rejected,SIML_UltimoTipo:'ALTA',
         SIML_RechazoSinFecha:false,SIML_IdCorreos:[...new Set([...processed,...ids])],
         SIML_Movimientos:sorted.map(mail=>{const {_row,...data}=mail;return data;}),
         SIML_SiniestroBase:number.slice(0,-3)};
@@ -109,9 +117,9 @@ export function buildPlan(rows, existing, dotacion, today) {
       const ids = [...new Set(mails.map(r=>text(r.id_correo)))];
       const processed = new Set(old.SIML_IdCorreos || []);
       if (text(old.TipoAccidente) === 'A' && text(old.Rechazado) === 'SI' &&
-          text(old.SIML_UltimoTipo) === 'RECHAZO' && !reporterChanged && ids.every(id=>processed.has(id))) continue;
+          text(old.SIML_UltimoTipo) === 'RECHAZO' && !reingresadoChanged && !reporterChanged && ids.every(id=>processed.has(id))) continue;
       const history = sorted.map(mail=>{const {_row,...data}=mail;return data;});
-      const patch = {TipoAccidente:'A',Rechazado:'SI',SIML_UltimoTipo:'RECHAZO',
+      const patch = {Reingresado:reingresado,TipoAccidente:'A',Rechazado:'SI',SIML_UltimoTipo:'RECHAZO',
         SIML_RechazoSinFecha:true,SIML_IdCorreos:[...new Set([...processed,...ids])],
         SIML_Movimientos:history,SIML_SiniestroBase:number.slice(0,-3)};
       fillReporter(patch);
@@ -123,7 +131,7 @@ export function buildPlan(rows, existing, dotacion, today) {
     }
     const origins = sorted.filter(r=>r.tipo==='DENUNCIA'||r.tipo==='REINGRESO');
     const latest = field => [...sorted].reverse().map(r=>text(r[field])).find(Boolean)||'';
-    const originDates = new Set(origins.map(r=>ymd(r.tipo==='REINGRESO'?r.fecha_movimiento:r.fecha_accidente)));
+    const originDates = new Set(origins.map(r=>originStart(r)));
     if(originDates.size>1 || originDates.has('')) {reject('Fechas de inicio faltantes o contradictorias.');continue;}
     const start = old ? ymd(old.Desde) : ([...originDates][0]||'');
     if(!start) {reject('Falta caso previo o denuncia con fecha de inicio.');continue;}
@@ -147,7 +155,7 @@ export function buildPlan(rows, existing, dotacion, today) {
     const workerDni = [...dnis][0] || dni(old?.DNI);
     if(!workerDni || !latest('trabajador') && !text(old?.Nombre)) {reject('Faltan DNI o nombre.');continue;}
     const worker = dotacion.get(workerDni) || {};
-    const patch = {};
+    const patch = {Reingresado:reingresado};
     const fields = {DNI:workerDni, CUIL:latest('cuil'), Nombre:latest('trabajador'),
       Descripcion:latest('descripcion'), Prestador:latest('prestador'),
       Legajo:text(worker.Legajo), Ubicacion:text(worker['Unidad organizativa']), Funcion:text(worker['Posición']),
@@ -155,6 +163,10 @@ export function buildPlan(rows, existing, dotacion, today) {
     for(const [k,v] of Object.entries(fields)) if(v && !text(old?.[k])) patch[k]=v;
     if(!old) Object.assign(patch,{Nro_Siniestro:number,Fecha:latest('fecha_correo'),Desde:start,Hasta:end,
       TipoAccidente:end?'A':'NC',TipoDenuncia:'',CIE10:'',CIE10_Desc:'',Observacion:'', 'Envio Denuncia':''});
+    const diseaseNotice = [...origins].reverse().find(isProfessionalDisease);
+    if (!old && diseaseNotice && !origins.some(r=>r.tipo==='REINGRESO')) {
+      patch.Fecha = ymd(diseaseNotice.fecha_accidente);
+    }
     if(lastType === 'ALTA') patch.Hasta = end;
     const desiredState = closed ? 'A' : 'NC';
     patch.TipoAccidente = desiredState;
@@ -179,7 +191,7 @@ export function buildPlan(rows, existing, dotacion, today) {
     const stateChanged = patch.Rechazado !== text(old?.Rechazado) || desiredState !== text(old?.TipoAccidente) ||
       (lastType === 'ALTA' && end !== ymd(old?.Hasta)) ||
       (isRejected && old?.SIML_RechazoSinFecha !== true);
-    const enriched = reentryChanged || stateChanged || observation !== text(old?.Observacion) ||
+    const enriched = reingresadoChanged || reentryChanged || stateChanged || observation !== text(old?.Observacion) ||
       (reporter && (reporterChanged || reporter !== text(old?.SIML_DenunciaIngresadaPor)));
     if(old && ids.every(id=>processed.has(id)) && !enriched) continue;
     patch.Observacion = observation;
@@ -213,7 +225,7 @@ export function buildPlan(rows, existing, dotacion, today) {
     const expected = old ? Object.fromEntries(Object.entries(old).filter(([k])=>k!=='id')) : null;
     actions.push({id,expected,patch,siniestro:number,status:old?'ACTUALIZAR':'CREAR',
       rows:mails.length,Desde:start,Hasta:end,Nombre:fields.Nombre||old?.Nombre||'',
-      reason:[dotacion.has(workerDni)?'':'Sin dotación: revisar área, provincia y legajo.', isRejected?'Rechazo: A/NC = A. Falta fecha efectiva; revisar Hasta y días manualmente.':''].filter(Boolean).join(' ')});
+      reason:[!old && diseaseNotice ? 'Enfermedad profesional: Desde toma la fecha del correo.' : '', dotacion.has(workerDni)?'':'Sin dotación: revisar área, provincia y legajo.', isRejected?'Rechazo: A/NC = A. Falta fecha efectiva; revisar Hasta y días manualmente.':''].filter(Boolean).join(' ')});
   }
   return {actions,pending,inputRows:rows.length};
 }
